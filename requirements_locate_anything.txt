@@ -1,0 +1,28 @@
+# LocateAnything-3B — server & client dependencies
+#
+# 1. Install PyTorch FIRST, matching your CUDA version:
+#    https://pytorch.org/get-started/locally/
+#    Example (CUDA 12.1):
+#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#
+# 2. Then install everything else:
+#      pip install -r requirements_locate_anything.txt
+
+# ── Model / inference ─────────────────────────────────────────────────────────
+transformers==4.57.1          # required by LocateAnything-3B
+peft
+torchvision                   # already covered by step 1, listed for completeness
+decord==0.6.0
+lmdb==1.7.5
+
+# ── Image processing ──────────────────────────────────────────────────────────
+Pillow==11.1.0
+numpy==1.26.4
+opencv-python-headless==4.11.0.86
+
+# ── Server ────────────────────────────────────────────────────────────────────
+fastapi>=0.111.0
+uvicorn[standard]>=0.29.0
+
+# ── Client ────────────────────────────────────────────────────────────────────
+requests>=2.31.0
