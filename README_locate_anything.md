@@ -58,11 +58,46 @@ The server downloads `nvidia/LocateAnything-3B` on first run (≈ 8 GB) and then
 | `DEVICE` | `cuda` (or `cpu` if no GPU) | Inference device |
 | `HOST` | `0.0.0.0` | Bind address |
 | `PORT` | `8100` | Bind port |
+| `GPU_IDLE_TIMEOUT` | `240` | Seconds of inactivity before the model is unloaded from GPU |
 
 Example — run on CPU with a different model:
 
 ```bash
 MODEL_ID=nvidia/LocateAnything-3B DEVICE=cpu PORT=9000 python locate_anything_server.py
+```
+
+---
+
+## GPU idle-unload
+
+To avoid occupying GPU VRAM when the server is not in use, the model is automatically offloaded from the GPU after `GPU_IDLE_TIMEOUT` seconds (default **4 minutes**) of inactivity. The next incoming request reloads it transparently from the local HuggingFace cache — no re-download required.
+
+```
+Startup  →  model loaded on GPU
+   ⋮
+[no requests for 4 min]  →  model unloaded, VRAM freed
+   ⋮
+[new request arrives]  →  model reloaded automatically  →  response returned
+```
+
+To change the timeout:
+
+```bash
+GPU_IDLE_TIMEOUT=120 python locate_anything_server.py   # 2 minutes
+GPU_IDLE_TIMEOUT=0   python locate_anything_server.py   # disable (never unload)
+```
+
+The `/health` endpoint reports the current idle time and timeout:
+
+```json
+{
+  "status": "ok",
+  "model": "nvidia/LocateAnything-3B",
+  "device": "cuda",
+  "model_loaded": true,
+  "idle_seconds": 47.3,
+  "gpu_idle_timeout": 240
+}
 ```
 
 ---
