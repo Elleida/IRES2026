@@ -12,11 +12,13 @@ Environment variables:
     PORT       bind port               (default: 8100)
 """
 
+import asyncio
 import base64
 import io
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from typing import Optional
 
@@ -39,9 +41,14 @@ MODEL_ID = os.getenv("MODEL_ID", "nvidia/LocateAnything-3B")
 DEVICE = os.getenv("DEVICE", "cuda" if torch.cuda.is_available() else "cpu")
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8100"))
+# Unload model from GPU after this many seconds of inactivity (default: 4 min)
+GPU_IDLE_TIMEOUT = int(os.getenv("GPU_IDLE_TIMEOUT", "240"))
 
 # ── Model worker (singleton) ──────────────────────────────────────────────────
 _worker: Optional["LocateAnythingWorker"] = None
+_last_used: float = 0.0          # monotonic timestamp of last inference call
+_load_lock: asyncio.Lock = asyncio.Lock()
+_watcher_task: Optional[asyncio.Task] = None
 
 
 class LocateAnythingWorker:
@@ -232,12 +239,61 @@ def decode_image(image_b64: str) -> Image.Image:
         ) from exc
 
 
-def get_worker() -> LocateAnythingWorker:
-    if _worker is None:
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Model is not loaded yet. Please retry in a moment.",
+def _unload_worker() -> None:
+    """Remove the model from GPU memory and free VRAM."""
+    global _worker
+    if _worker is not None:
+        logger.info(
+            "Idle timeout (%ds) reached — unloading model from GPU.",
+            GPU_IDLE_TIMEOUT,
         )
+        del _worker
+        _worker = None
+        if DEVICE == "cuda":
+            torch.cuda.empty_cache()
+            logger.info("GPU memory released.")
+
+
+async def _load_worker() -> "LocateAnythingWorker":
+    """Load (or reload) the model, serialised by a lock so concurrent
+    requests don't trigger a double-load."""
+    global _worker, _last_used
+    async with _load_lock:
+        if _worker is None:  # re-check after acquiring the lock
+            logger.info("Loading model on %s …", DEVICE)
+            dtype = torch.bfloat16 if DEVICE == "cuda" else torch.float32
+            loop = asyncio.get_event_loop()
+            _worker = await loop.run_in_executor(
+                None,
+                lambda: LocateAnythingWorker(MODEL_ID, device=DEVICE, dtype=dtype),
+            )
+        _last_used = time.monotonic()
+    return _worker
+
+
+async def _idle_watcher() -> None:
+    """Background task: unload the model after GPU_IDLE_TIMEOUT seconds
+    of inactivity. Checks every 30 seconds."""
+    while True:
+        await asyncio.sleep(30)
+        if _worker is not None and _last_used > 0:
+            idle = time.monotonic() - _last_used
+            if idle >= GPU_IDLE_TIMEOUT:
+                async with _load_lock:
+                    # Re-check inside the lock to avoid a race with a
+                    # request that just touched _last_used.
+                    if _worker is not None and (
+                        time.monotonic() - _last_used
+                    ) >= GPU_IDLE_TIMEOUT:
+                        _unload_worker()
+
+
+async def get_worker() -> "LocateAnythingWorker":
+    """Return the active worker, reloading the model if it was unloaded."""
+    global _last_used
+    if _worker is None:
+        return await _load_worker()
+    _last_used = time.monotonic()
     return _worker
 
 
@@ -265,15 +321,16 @@ def build_response(result: dict, image: Image.Image) -> PredictionResponse:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _worker
+    global _watcher_task
     logger.info("Starting up — device=%s, model=%s", DEVICE, MODEL_ID)
-    dtype = torch.bfloat16 if DEVICE == "cuda" else torch.float32
-    _worker = LocateAnythingWorker(MODEL_ID, device=DEVICE, dtype=dtype)
+    logger.info("GPU idle timeout: %d seconds.", GPU_IDLE_TIMEOUT)
+    await _load_worker()  # eager load at startup
+    _watcher_task = asyncio.create_task(_idle_watcher())
     yield
     logger.info("Shutting down …")
-    del _worker
-    if DEVICE == "cuda":
-        torch.cuda.empty_cache()
+    if _watcher_task is not None:
+        _watcher_task.cancel()
+    _unload_worker()
 
 
 # ── FastAPI application ───────────────────────────────────────────────────────
@@ -298,11 +355,14 @@ app = FastAPI(
 @app.get("/health", tags=["Meta"])
 async def health():
     """Check server and model status."""
+    idle = round(time.monotonic() - _last_used, 1) if _last_used > 0 else None
     return {
         "status": "ok",
         "model": MODEL_ID,
         "device": DEVICE,
         "model_loaded": _worker is not None,
+        "idle_seconds": idle,
+        "gpu_idle_timeout": GPU_IDLE_TIMEOUT,
     }
 
 
@@ -312,7 +372,7 @@ async def health():
 @app.post("/predict", response_model=PredictionResponse, tags=["Inference"])
 async def predict(req: PredictRequest):
     """Run a **custom prompt** against the model (free-form)."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     try:
         result = w.predict(
@@ -335,7 +395,7 @@ async def detect(req: DetectRequest):
     Supported tasks: open-set object detection, dense multi-object detection,
     document layout analysis.
     """
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     cats = "</c>".join(req.categories)
     prompt = f"Locate all the instances that matches the following description: {cats}."
@@ -356,7 +416,7 @@ async def detect(req: DetectRequest):
 @app.post("/ground/single", response_model=PredictionResponse, tags=["Inference"])
 async def ground_single(req: PhraseRequest):
     """Phrase grounding — locate a **single** instance matching the phrase."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     prompt = (
         f"Locate a single instance that matches the following description: {req.phrase}."
@@ -378,7 +438,7 @@ async def ground_single(req: PhraseRequest):
 @app.post("/ground/multi", response_model=PredictionResponse, tags=["Inference"])
 async def ground_multi(req: PhraseRequest):
     """Phrase grounding — locate **all** instances matching the phrase."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     prompt = (
         f"Locate all the instances that match the following description: {req.phrase}."
@@ -400,7 +460,7 @@ async def ground_multi(req: PhraseRequest):
 @app.post("/ground/text", response_model=PredictionResponse, tags=["Inference"])
 async def ground_text(req: PhraseRequest):
     """Text grounding — locate the bounding box of a specific text string."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     prompt = f"Please locate the text referred as {req.phrase}."
     try:
@@ -420,7 +480,7 @@ async def ground_text(req: PhraseRequest):
 @app.post("/detect/text", response_model=PredictionResponse, tags=["Inference"])
 async def detect_text(req: BaseImageRequest):
     """Scene text detection — detect **all text** in the image."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     prompt = "Detect all the text in box format."
     try:
@@ -443,7 +503,7 @@ async def ground_gui(req: GUIRequest):
 
     Set `output_type='point'` for a centre-point prediction instead of a box.
     """
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     if req.output_type == "point":
         prompt = f"Point to: {req.phrase}."
@@ -466,7 +526,7 @@ async def ground_gui(req: GUIRequest):
 @app.post("/point", response_model=PredictionResponse, tags=["Inference"])
 async def point(req: PhraseRequest):
     """Pointing — return the centre point of the described object."""
-    w = get_worker()
+    w = await get_worker()
     image = decode_image(req.image_b64)
     prompt = f"Point to: {req.phrase}."
     try:
